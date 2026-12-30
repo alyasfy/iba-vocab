@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.github.com; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex">
+<title>IBA Vocab</title>
+<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon.png"><link rel="icon" href="icon.png">
+<meta name="apple-mobile-web-app-title" content="Vocab"><meta name="apple-mobile-web-app-capable" content="yes">
+<style id="boot">body{margin:0;background:#faf8f3;color:#222;font:16px/1.6 system-ui,sans-serif}#setup{max-width:440px;margin:0 auto;padding:32px 20px}
+#setup input{width:100%;box-sizing:border-box;font:16px system-ui;padding:12px;margin:8px 0 14px;border:1px solid #8a8375;border-radius:8px}
+#setup button{width:100%;min-height:50px;font:600 17px system-ui;background:#9a3412;color:#fff;border:0;border-radius:25px}#msg{color:#b91c1c}
+@media (prefers-color-scheme:dark){body{background:#1b1a18;color:#ece8e1}#setup input{background:#262421;color:inherit}#msg{color:#fca5a5}}</style>
+</head><body><div id="setup"><p id="msg" role="status">Loading…</p></div>
+<script>
+// Empty door: no data here. The app and its words come from a private repo, with a token kept only on this phone.
+(()=>{
+const API=(location.hostname==='localhost'?location.origin+'/gh':'https://api.github.com')+'/repos/alyasfy/iba-vocab-data';
+const NEED=['index.html','phone.js','cards.json','quiz.json','origins.json','progress.json'];
+const UP={hard:'medium',medium:'easy',easy:'veryeasy',veryeasy:'mastered',mastered:'mastered'},DOWN={hard:'hard',medium:'hard',easy:'medium',veryeasy:'easy',mastered:'veryeasy'},INT={hard:1,medium:3,easy:7,veryeasy:14,mastered:21};
+const LS=localStorage,get=(k,d)=>{try{return JSON.parse(LS.getItem(k))??d}catch{return d}},put=(k,v)=>LS.setItem(k,JSON.stringify(v));
+const real=window.fetch.bind(window),store=()=>caches.open('vocab-data');
+let dev=LS.getItem('phone-dev');if(!dev){dev=[...crypto.getRandomValues(new Uint8Array(6))].map(x=>x.toString(16).padStart(2,'0')).join('');LS.setItem('phone-dev',dev)}
+const box=()=>get('phone-box',{n:0,ev:[],time:{}});   // this phone's own grades, kept until the Mac has them
+const read=async n=>{const r=await (await store()).match('/d/'+n);return r?r.text():null};
+const plus=(n,d)=>{const x=new Date(d+'T12:00Z');x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10)};
+// one event on top of the Mac's progress: same rules as phone_sync.py apply()
+function apply(p,e){
+  if('pick' in e){const o=(p.picks??={})[e.day]??={};o[e.q]??=e.pick;return}
+  const w=p.words[e.k];if(!w?.lvl||(w.last||'')>e.d)return;
+  const first=p.log.find(x=>x.d===e.d&&x.k===e.k&&(x.r==='v'||x.r==='x'));let from,miss;
+  if(e.fix){if(!first)return;from=first.from;miss=Math.max(0,(w.miss||0)+(e.knew?-1:1))}
+  else{if(first||(w.due||'9')>e.d)return;from=w.lvl;miss=(w.miss||0)+(e.knew?0:1)}
+  const to=(e.knew?UP:DOWN)[from];Object.assign(w,{lvl:to,due:plus(INT[to],e.d),miss,last:e.d});
+  p.log.push({d:e.d,k:e.k,r:e.knew?'v':'x',from,to,src:'phone',...(e.fix?{fix:true}:{})});
+}
+async function progress(){
+  const p=JSON.parse(await read('progress.json')),b=box(),seen=p.phone?.[dev]||{n:0,time:{}};
+  b.ev.filter(e=>e.n>seen.n).forEach(e=>apply(p,e));
+  for(const d in b.time)(p.time??={})[d]=(p.time[d]||0)+Math.max(0,b.time[d]-(seen.time[d]||0));
+  return p;
+}
+// index.html talks to these addresses; here they are answered from the phone
+const J=o=>new Response(typeof o==='string'?o:JSON.stringify(o),{headers:{'Content-Type':'application/json'}});
+window.fetch=async(u,o)=>{
+  if(typeof u!=='string'||u[0]!=='/')return real(u,o);
+  if(u==='/ping')return J({rev:0});
+  if(u==='/progress'&&o?.method==='POST'){
+    const m=JSON.parse(o.body),b=box(),add=e=>b.ev.push({n:++b.n,...e});
+    (m.log||[]).forEach(e=>{if(e.r==='v'||e.r==='x')add({d:e.d,k:e.k,knew:e.r==='v',...(e.fix?{fix:true}:{})})});
+    for(const d in m.picks||{})for(const q in m.picks[d])add({day:d,q,pick:m.picks[d][q]});
+    for(const d in m.time||{})b.time[d]=(b.time[d]||0)+m.time[d];
+    put('phone-box',b);if(m.log||m.picks)soon();return J({});
+  }
+  if(u==='/progress')return J(await progress());
+  return J(await read(u.slice(1))||{});
+};
+async function gh(path,o={}){
+  const r=await real(API+path,{cache:'no-store',...o,headers:{Authorization:'Bearer '+LS.getItem('phone-token'),Accept:o.raw?'application/vnd.github.raw+json':'application/vnd.github+json'}});
+  if(!r.ok)throw Object.assign(new Error('GitHub '+r.status),{status:r.status});
+  return o.raw?r.text():r.json();
+}
+let busy=null,timer,again=false;
+const soon=()=>{clearTimeout(timer);timer=setTimeout(sync,2500)};
+function sync(){if(busy){again=true;return busy}return busy=run().then(()=>state('')).catch(e=>{state(e.status===401||e.status===403||e.status===404?'token':'offline');throw e}).finally(()=>{busy=null;if(again){again=false;soon()}})}
+async function run(){
+  const there=Object.fromEntries((await gh('/contents/')).map(f=>[f.name,f.sha])),have=get('phone-sha',{}),c=await store();let fresh=false;
+  for(const n of NEED)if(there[n]&&there[n]!==have[n]){
+    const t=await gh('/git/blobs/'+there[n],{raw:true});await c.put('/d/'+n,new Response(t));have[n]=there[n];put('phone-sha',have);
+    if(n==='progress.json'||n==='quiz.json')fresh=true;}
+  const seen=JSON.parse(await read('progress.json')).phone?.[dev]||{n:0,time:{}},b=box();
+  if(seen.n>b.n)b.n=seen.n;
+  b.ev=b.ev.filter(e=>e.n>seen.n);put('phone-box',b);   // the Mac has these: no longer needed here
+  const mine=JSON.stringify({ev:b.ev,time:b.time}),name=`phone-${dev}.json`;
+  if((b.ev.length||Object.keys(b.time).some(d=>b.time[d]>(seen.time[d]||0)))&&mine!==LS.getItem('phone-sent')){
+    await gh('/contents/'+name,{method:'PUT',body:JSON.stringify({message:'phone',content:btoa(String.fromCharCode(...new TextEncoder().encode(mine))),...(there[name]?{sha:there[name]}:{})})});
+    LS.setItem('phone-sent',mine);}
+  if(fresh)window.phoneRefresh?.();
+}
+// a small line at the top only when something is wrong
+function state(s){const h=document.querySelector('main header');if(!h)return;let e=document.getElementById('net');
+  if(!s){e?.remove();return}
+  if(!e){e=document.createElement('button');e.id='net';e.style.cssText='all:unset;display:block;padding:6px 2px;font-size:13px;color:var(--muted)';h.after(e)}
+  const n=box().ev.length;e.textContent=s==='token'?'⚠ GitHub token refused or expired. Tap to enter a new one.':`Offline · ${n} answers waiting to sync`;
+  e.onclick=()=>s==='token'?setup():sync().catch(()=>{})}
+async function boot(){   // the Mac's page as it is, then phone.js
+  const doc=new DOMParser().parseFromString(await read('index.html'),'text/html'),code=doc.querySelector('body script').textContent,extra=await read('phone.js');
+  document.getElementById('boot')?.remove();document.head.append(document.importNode(doc.querySelector('style'),true));
+  doc.querySelectorAll('body script').forEach(s=>s.remove());document.body.innerHTML=doc.body.innerHTML;
+  for(const t of[code,extra]){const s=document.createElement('script');s.textContent=t;document.body.append(s)}
+  const quiet=()=>{if(document.visibilityState==='visible')sync().catch(()=>{})};
+  addEventListener('online',quiet);setInterval(quiet,60000);
+  document.addEventListener('visibilitychange',()=>document.visibilityState==='hidden'?box().ev.length&&sync().catch(()=>{}):quiet());
+}
+function setup(m=''){
+  document.querySelector('main')?.remove();document.getElementById('setup')?.remove();
+  document.body.insertAdjacentHTML('afterbegin',`<form id="setup"><h1>IBA Vocab</h1><label for="tk">GitHub token (starts with github_pat_)</label><input id="tk" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required><button>Connect</button><p id="msg" role="status"></p></form>`);
+  document.getElementById('msg').textContent=m;
+  document.getElementById('setup').onsubmit=async e=>{e.preventDefault();const msg=document.getElementById('msg');LS.setItem('phone-token',document.getElementById('tk').value.trim());msg.textContent='Downloading the words…';
+    try{await sync();location.reload()}catch(x){msg.textContent=x.status?`GitHub refused this token (${x.status}). It needs access to iba-vocab-data with Contents: Read and write.`:'No connection. Try again.'}};
+}
+(async()=>{
+  navigator.serviceWorker?.register('sw.js').catch(()=>{});navigator.storage?.persist?.();
+  if(!LS.getItem('phone-token'))return setup();
+  if((await Promise.all(NEED.map(read))).some(x=>!x)){try{await sync()}catch(e){return setup(e.status?`GitHub refused the token (${e.status}).`:'The first download needs internet.')}}
+  await boot();sync().catch(()=>{});
+})();
+})();
+</script></body></html>
